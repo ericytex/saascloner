@@ -30,6 +30,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.on_event("startup")
+def startup_db_init():
+    conn = get_conn()
+    ensure_schema(conn)
+    conn.close()
+
+
 
 # ── DB helpers ──────────────────────────────────────────────────────────────
 def get_conn():
@@ -65,7 +72,14 @@ def ensure_schema(conn):
         ("location", "TEXT"), ("profit_margin", "TEXT"), ("founder_name", "TEXT"),
         ("founder_handle", "TEXT"), ("founder_followers", "TEXT"), 
         ("tech_stack_frontend", "TEXT"), ("tech_stack_backend", "TEXT"),
-        ("business_details_json", "TEXT")
+        ("business_details_json", "TEXT"), ("tech_stack_json", "TEXT"),
+        ("for_sale", "BOOLEAN"), ("asking_price_usd", "REAL"), ("revenue_multiple", "REAL"),
+        ("buyers", "INTEGER"), ("offers", "INTEGER"),
+        ("all_time_revenue_usd", "REAL"), ("mrr_usd", "REAL"), ("monthly_revenue_last_30_days_usd", "REAL"),
+        ("revenue_change_percent", "REAL"), ("active_subscriptions", "INTEGER"), ("users", "INTEGER"),
+        ("business_type", "TEXT"), ("value_proposition", "TEXT"), ("problem_solved", "TEXT"),
+        ("target_audience", "TEXT"), ("pricing_json", "TEXT"), ("categories_json", "TEXT"),
+        ("verification_source", "TEXT"), ("data_verified", "BOOLEAN"), ("last_updated_date", "TEXT")
     ]
     for col, dtype in cols:
         try:
@@ -107,7 +121,6 @@ def _run_scraper_thread(keyword, min_mrr, founded_year, pages):
 
         # Save search history
         conn = get_conn()
-        ensure_schema(conn)
         conn.execute(
             """INSERT INTO search_history (search_date, query, min_mrr, founded_year, pages, result_count)
                VALUES (?,?,?,?,?,?)""",
@@ -162,6 +175,45 @@ async def refresh_leaderboard():
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
+@app.post("/api/startups/deep-search")
+async def deep_search_startup(url: str = Query(...)):
+    """Perform a deep scrape on a single startup URL using Crawl4AI."""
+    try:
+        from scraper import crawl4ai_enrich, TrustMRRScraperV2
+        
+        conn = get_conn()
+        row = conn.execute("SELECT * FROM trustmrr_history WHERE url = ?", (url,)).fetchone()
+        conn.close()
+        
+        if not row:
+            return {"status": "error", "message": "Startup not found in database"}
+
+        app_data = dict(row)
+        
+        # Prevent completely redone scrapes if we already have it? 
+        # The frontend checks this, but we'll do the enrichment anyway since endpoint was called
+        await crawl4ai_enrich(app_data)
+        
+        scraper = TrustMRRScraperV2()
+        scraper.apps = [app_data]
+        scraper.save_to_sqlite(DB_PATH)
+        
+        # Reload and return
+        conn = get_conn()
+        updated_row = conn.execute("SELECT id, name, url, description, mrr, growth_rate, founded, category, logo_url, all_time_revenue, rank, subscriptions, location, profit_margin, founder_name, founder_handle, founder_followers, tech_stack_frontend, tech_stack_backend, tech_stack_json, business_details_json, for_sale, asking_price_usd, revenue_multiple, buyers, offers, all_time_revenue_usd, mrr_usd, monthly_revenue_last_30_days_usd, revenue_change_percent, active_subscriptions, users, business_type, value_proposition, problem_solved, target_audience, pricing_json, categories_json, verification_source, data_verified, last_updated_date, chart_source, revenue_history_json, scrape_date FROM trustmrr_history WHERE url = ?", (url,)).fetchone()
+        conn.close()
+        
+        d = dict(updated_row) if updated_row else app_data
+        for field in ["revenue_history_json", "pricing_json", "categories_json", "tech_stack_json", "business_details_json"]:
+            try:
+                d[field.replace("_json", "")] = json.loads(d.get(field) or "[]")
+            except Exception:
+                d[field.replace("_json", "")] = []
+
+        return {"status": "ok", "data": d}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
 @app.get("/api/search/status")
 async def scrape_status():
     """Poll this to get live progress and results when ready."""
@@ -183,7 +235,6 @@ def get_startups(
 ):
     """Return stored startups from DB with optional filters."""
     conn = get_conn()
-    ensure_schema(conn)
     q = """SELECT id, name, url, description, mrr, growth_rate, founded, category,
                   logo_url, all_time_revenue, rank, subscriptions, location, profit_margin, 
                   founder_name, founder_handle, founder_followers, 
@@ -227,7 +278,6 @@ def get_startups(
 def get_history(limit: int = 50):
     """Return past search queries."""
     conn = get_conn()
-    ensure_schema(conn)
     rows = conn.execute(
         "SELECT * FROM search_history ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
@@ -239,15 +289,23 @@ def get_history(limit: int = 50):
 def get_trends():
     """Return growth analytics — top categories, avg MRR by year, top performers."""
     conn = get_conn()
-    ensure_schema(conn)
 
     # Group by founded year
     by_year = conn.execute("""
         SELECT founded,
                COUNT(*) as count,
-               AVG(CAST(REPLACE(REPLACE(LOWER(mrr), '$', ''), ',', '') AS REAL)) as avg_mrr
+               AVG(CAST(
+                   REPLACE(
+                       REPLACE(
+                           REPLACE(LOWER(ifnull(mrr, '0')), '$', ''), 
+                           ',', ''
+                       ), 
+                       'k', '000'
+                   ) AS REAL
+               )) as avg_mrr
         FROM trustmrr_history
-        GROUP BY founded HAVING id = MAX(id)
+        WHERE founded IS NOT NULL AND founded != ''
+        GROUP BY founded
         ORDER BY founded DESC
     """).fetchall()
 
@@ -255,8 +313,9 @@ def get_trends():
     top = conn.execute("""
         SELECT name, url, mrr, founded, description
         FROM trustmrr_history
-        GROUP BY url HAVING id = MAX(id)
-        ORDER BY CAST(REPLACE(REPLACE(LOWER(mrr), '$', ''), ',', '') AS REAL) DESC
+        ORDER BY CAST(
+           REPLACE(REPLACE(REPLACE(LOWER(ifnull(mrr, '0')), 'k', '000'), '$', ''), ',', '') AS REAL
+        ) DESC
         LIMIT 10
     """).fetchall()
 

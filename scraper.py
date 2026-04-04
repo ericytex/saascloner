@@ -51,233 +51,83 @@ def normalize_mrr(mrr_str):
 
 
 # ── Stage 2: Crawl4AI chart + metadata extractor ──────────────────────────────
-JS_EXTRACT = r"""
-    (() => {
-        const result = { 
-            founded: null, 
-            chart_data: null, 
-            source: null,
-            logo_url: null,
-            all_time_revenue: null,
-            rank: null,
-            subscriptions: null,
-            founder: null,
-            location: null,
-            business_details: null,
-            tech_stack: null,
-            asking_price: null,
-            profit_margin: null
-        };
-        
-        try {
-            const nd = window.__NEXT_DATA__;
-            if (nd && nd.props?.pageProps?.startup) {
-                const s = nd.props.pageProps.startup;
-                result.all_time_revenue = s.allTimeRevenue || null;
-                result.rank = s.rank || null;
-                result.subscriptions = s.activeSubscriptions || s.subscriptionsCount || null;
-                result.founder = s.founder || null;
-                result.location = s.countryName || s.countryCode || null;
-                result.business_details = s.businessDetails || null;
-                result.tech_stack = s.techStack || null;
-                result.profit_margin = s.profitMargin || null;
-                result.founded = String(s.founded || s.foundedYear || '');
-                result.logo_url = s.logoUrl || s.iconUrl || null;
-                result.asking_price = s.askingPrice || null;
-                result.revenue_multiple = s.revenueMultiple || null;
-                result.users = s.activeUsers || s.usersCount || null;
-                result.business_type = s.businessType || null;
-                
-                // Status mapping
-                result.for_sale = s.isForSale || (s.listingStatus === 'FOR_SALE') || false;
-                result.buyers = s.interestedBuyersCount || 0;
-                result.offers = s.offersReceivedCount || 0;
-
-                // Rich Insights
-                result.insights = {
-                    value_proposition: s.valueProposition || s.tagline || null,
-                    problem_solved: s.problemSolved || s.briefDescription || null,
-                    target_audience: s.targetAudience || null
-                };
-
-                // Pricing
-                result.pricing = s.pricingPlans || s.plans || null;
-                result.categories = s.categories?.map(c => typeof c === 'string' ? c : c.name) || [];
-                
-                // Meta
-                result.verification = {
-                    source: s.verificationSource || s.paymentProvider || null,
-                    verified: s.isVerified || false,
-                    updated: s.updatedAt || s.lastSyncedAt || null
-                };
-
-                if (nd.props.pageProps.revenueData && Array.isArray(nd.props.pageProps.revenueData)) {
-                    result.chart_data = nd.props.pageProps.revenueData;
-                    result.source = '__NEXT_DATA__';
-                }
-            }
-        } catch(e) {}
-
-        // Fallback for logos/charts via DOM
-        if (!result.logo_url) {
-            const logoEl = document.querySelector('img[alt*="logo"]') || document.querySelector('header img');
-            if (logoEl) result.logo_url = logoEl.src;
-        }
-
-        if (!result.chart_data) {
-            try {
-                const svg = document.querySelector('.recharts-surface');
-                if (svg) {
-                    const yTicks = [...document.querySelectorAll('.recharts-yAxis .recharts-cartesian-axis-tick-value tspan')]
-                        .map(el => el.textContent.trim())
-                        .filter(t => t.startsWith('$') || t === '$0');
-                    const xTicks = [...document.querySelectorAll('.recharts-xAxis .recharts-cartesian-axis-tick-value tspan')]
-                        .map(el => el.textContent.trim());
-
-                    if (yTicks.length > 1 && xTicks.length > 1) {
-                        const svgH = svg.getAttribute('height') || 400;
-                        const yPad = 5;
-                        const yBottom = Number(svgH) - 35;
-
-                        function parseDollar(s) {
-                            s = s.replace('$','').replace(',','');
-                            if (s.includes('k')) return parseFloat(s)*1000;
-                            if (s.includes('m')) return parseFloat(s)*1000000;
-                            return parseFloat(s) || 0;
-                        }
-
-                        const yVals = yTicks.map(parseDollar).filter(v => !isNaN(v));
-                        const yMin = Math.min(...yVals);
-                        const yMax = Math.max(...yVals);
-
-                        const segment = document.querySelectorAll('.recharts-area-curve');
-                        if (segment.length > 0) {
-                            let curvePath = null;
-                            for (const p of segment) {
-                                if (!p.getAttribute('stroke-dasharray')) { curvePath = p; break; }
-                            }
-                            if (!curvePath) curvePath = segment[segment.length - 1];
-                            
-                            const d = curvePath.getAttribute('d') || '';
-                            const coords = [];
-                            const re = /([MCL])\s*([\d.]+),([\d.]+)/g;
-                            let m;
-                            while ((m = re.exec(d)) !== null) {
-                                coords.push({ x: parseFloat(m[2]), y: parseFloat(m[3]) });
-                            }
-
-                            const chartAreaH = yBottom - yPad;
-                            const points = coords.map((c, i) => ({
-                                date: xTicks[i] || `Point ${i+1}`,
-                                revenue: Math.round(yMin + ((yBottom - c.y) / chartAreaH) * (yMax - yMin))
-                            }));
-
-                            if (points.length > 0) {
-                                result.chart_data = points;
-                                result.source = 'svg_parse';
-                            }
-                        }
-                    }
-                }
-            } catch(e) {}
-        }
-        
-        let el = document.createElement('script');
-        el.id = '__trustmrr_extracted';
-        el.type = 'application/json';
-        el.textContent = JSON.stringify(result);
-        document.body.appendChild(el);
-    })();
-"""
-
 async def crawl4ai_enrich(app):
-    """Use Crawl4AI (real Chromium) to extract full startup metadata including logos."""
+    """Use fast cloudscraper to extract full startup metadata from Next.js JSON (No Headless Browser Required)"""
     try:
-        from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig, CacheMode
+        def fetch_and_parse():
+            import cloudscraper
+            from bs4 import BeautifulSoup
+            scraper = cloudscraper.create_scraper()
+            r = scraper.get(app['url'], timeout=15)
+            if r.status_code != 200:
+                return None
+            soup = BeautifulSoup(r.text, "html.parser")
+            script = soup.find("script", id="__NEXT_DATA__")
+            if not script or not script.string:
+                return None
+            import json
+            return json.loads(script.string)
+
+        nd = await asyncio.to_thread(fetch_and_parse)
+        if not nd:
+            return
+
+        s = nd.get('props', {}).get('pageProps', {}).get('startup', {})
         
-        browser_cfg = BrowserConfig(
-            browser_type="chromium",
-            headless=True,
-            extra_args=["--disable-blink-features=AutomationControlled"]
-        )
-        run_cfg = CrawlerRunConfig(
-            js_code=[JS_EXTRACT],
-            wait_for="js:() => { return window.__NEXT_DATA__ !== undefined || document.querySelector('img') !== null; }",
-            delay_before_return_html=2.0,
-            cache_mode=CacheMode.BYPASS,
-            page_timeout=30000
-        )
+        # Core
+        app['logo_url'] = s.get('logoUrl') or s.get('iconUrl') or app.get('logo_url')
+        app['Founded'] = str(s.get('founded') or s.get('foundedYear') or app.get('Founded', ''))
+        app['all_time_revenue'] = s.get('allTimeRevenue')
+        app['rank'] = s.get('rank')
+        app['subscriptions'] = s.get('activeSubscriptions') or s.get('subscriptionsCount')
+        app['location'] = s.get('countryName') or s.get('countryCode')
+        app['profit_margin'] = s.get('profitMargin')
 
-        async with AsyncWebCrawler(config=browser_cfg) as crawler:
-            result = await crawler.arun(url=app['url'], config=run_cfg)
-            
-            data = None
-            if result and result.html:
-                soup = BeautifulSoup(result.html, "html.parser")
-                tag = soup.find(id="__trustmrr_extracted")
-                if tag and tag.string:
-                    try:
-                        data = json.loads(tag.string)
-                    except json.JSONDecodeError:
-                        pass
-                        
-            if data:
-                app['logo_url'] = data.get('logo_url') or app.get('logo_url')
-                app['Founded'] = data.get('founded') or app.get('Founded')
-                app['all_time_revenue'] = data.get('all_time_revenue')
-                app['rank'] = data.get('rank')
-                app['subscriptions'] = data.get('subscriptions')
-                app['location'] = data.get('location')
-                app['profit_margin'] = data.get('profit_margin')
-                
-                # v6 Deep Features
-                app['for_sale'] = data.get('for_sale')
-                app['asking_price_usd'] = data.get('asking_price')
-                app['revenue_multiple'] = data.get('revenue_multiple')
-                app['buyers'] = data.get('buyers')
-                app['offers'] = data.get('offers')
-                app['users'] = data.get('users')
-                app['business_type'] = data.get('business_type')
-                
-                if data.get('insights'):
-                    i = data['insights']
-                    app['value_proposition'] = i.get('value_proposition')
-                    app['problem_solved'] = i.get('problem_solved')
-                    app['target_audience'] = i.get('target_audience')
-                
-                if data.get('pricing'):
-                    app['pricing_json'] = json.dumps(data['pricing'])
-                
-                if data.get('categories'):
-                    app['categories_json'] = json.dumps(data['categories'])
-                
-                if data.get('verification'):
-                    v = data['verification']
-                    app['verification_source'] = v.get('source')
-                    app['data_verified'] = v.get('verified')
-                    app['last_updated_date'] = v.get('updated')
+        # Deep Features
+        app['for_sale'] = s.get('isForSale') or (s.get('listingStatus') == 'FOR_SALE') or False
+        app['asking_price_usd'] = s.get('askingPrice')
+        app['revenue_multiple'] = s.get('revenueMultiple')
+        app['buyers'] = s.get('interestedBuyersCount', 0)
+        app['offers'] = s.get('offersReceivedCount', 0)
+        app['users'] = s.get('activeUsers') or s.get('usersCount')
+        app['business_type'] = s.get('businessType')
 
-                if data.get('founder'):
-                    f = data['founder']
-                    app['founder_name'] = f.get('fullName') or f.get('displayName')
-                    app['founder_handle'] = f.get('twitterHandle') or f.get('handle')
-                    app['founder_followers'] = f.get('twitterFollowerCount')
-                
-                if data.get('tech_stack'):
-                    ts = data['tech_stack']
-                    app['tech_stack_frontend'] = ", ".join([t['name'] for t in ts if t.get('type') == 'FRONTEND'])
-                    app['tech_stack_backend'] = ", ".join([t['name'] for t in ts if t.get('type') == 'BACKEND'])
-                    app['tech_stack_json'] = json.dumps(ts)
-                
-                if data.get('business_details'):
-                    app['business_details_json'] = json.dumps(data['business_details'])
+        # Insights
+        app['value_proposition'] = s.get('valueProposition') or s.get('tagline')
+        app['problem_solved'] = s.get('problemSolved') or s.get('briefDescription')
+        app['target_audience'] = s.get('targetAudience')
 
-                if data.get('chart_data'):
-                    app['revenue_history'] = data['chart_data']
-                    app['chart_source'] = data.get('source', 'unknown')
-                    logger.info(f"  ✓ Deep enriched {app.get('name')} (v6 Intelligence + Charts).")
-                else:
-                    logger.debug(f"  ✓ Deep enriched {app.get('name')} (Metadata only).")
+        # JSON fields
+        app['pricing_json'] = json.dumps(s.get('pricingPlans') or s.get('plans') or [])
+        categories = s.get('categories') or []
+        app['categories_json'] = json.dumps([c if isinstance(c, str) else c.get('name') for c in categories])
+
+        app['verification_source'] = s.get('verificationSource') or s.get('paymentProvider')
+        app['data_verified'] = s.get('isVerified', False)
+        app['last_updated_date'] = s.get('updatedAt') or s.get('lastSyncedAt')
+
+        # Founder
+        f = s.get('founder') or {}
+        app['founder_name'] = f.get('fullName') or f.get('displayName')
+        app['founder_handle'] = f.get('twitterHandle') or f.get('handle')
+        app['founder_followers'] = f.get('twitterFollowerCount')
+
+        # Tech Stack
+        ts = s.get('techStack') or []
+        app['tech_stack_frontend'] = ", ".join([t.get('name') for t in ts if isinstance(t, dict) and t.get('type') == 'FRONTEND'])
+        app['tech_stack_backend'] = ", ".join([t.get('name') for t in ts if isinstance(t, dict) and t.get('type') == 'BACKEND'])
+        app['tech_stack_json'] = json.dumps(ts)
+
+        app['business_details_json'] = json.dumps(s.get('businessDetails') or {})
+
+        # Chart Data
+        rd = nd.get('props', {}).get('pageProps', {}).get('revenueData')
+        if isinstance(rd, list) and len(rd) > 0:
+            app['revenue_history'] = rd
+            app['chart_source'] = '__NEXT_DATA__'
+            logger.info(f"  ✓ Deep enriched {app.get('name')} (Fast JSON Extraction + Charts).")
+        else:
+            logger.debug(f"  ✓ Deep enriched {app.get('name')} (Metadata only).")
 
     except Exception as e:
         logger.debug(f"Deep enrichment error for {app.get('url')}: {e}")

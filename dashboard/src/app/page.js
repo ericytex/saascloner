@@ -49,6 +49,7 @@ function StartupCard({ s, onOpen }) {
   
   return (
     <div className="premium-card" onClick={() => onOpen(s)}>
+      {s.for_sale && <div className="card-badge-right">FOR SALE</div>}
       <div className="card-header">
         <div className="card-avatar" style={{ overflow: 'hidden' }}>
           {s.logo_url ? (
@@ -65,11 +66,6 @@ function StartupCard({ s, onOpen }) {
         <div className="card-title-group">
           <div className="card-name-row">
             <span className="card-name-premium">{s.name}</span>
-            {s.category && <span className="category-badge">{s.category}</span>}
-          </div>
-          <div className="card-stats-mini">
-            {s.founder_followers && <span className="stat-follower">👥 {s.founder_followers}</span>}
-            {s.location && <span className="stat-location">📍 {s.location}</span>}
           </div>
         </div>
       </div>
@@ -79,33 +75,53 @@ function StartupCard({ s, onOpen }) {
       </p>
 
       <div className="metrics-grid">
-        <div className="metric-box">
-          <label>REVENUE (30D)</label>
-          <div className="metric-val-row">
-             <span className="metric-main">{s.mrr || '$0'}</span>
-             {growth && <span className={`growth-indicator ${isPositive ? 'pos' : 'neg'}`}>{isPositive ? '↑' : '↓'}{growth}</span>}
+        <div className="metric-col">
+          <div className="metric-label">REVENUE (30D)</div>
+          <div className="metric-main">{s.mrr || '$0'}</div>
+          <div className="metric-sparkline">
+            {rh.length > 0 && <MiniChart data={rh} color="#3b82f6" sparkline={true} />}
           </div>
         </div>
-        <div className="metric-box">
-          <label>RANK</label>
-          <span className="metric-main">{s.rank || '—'}</span>
+        <div className="metric-col with-separator">
+          <div className="metric-label-row">
+            <span className="metric-label">MRR</span>
+            {growth && <span className={`growth-indicator ${isPositive ? 'pos' : 'neg'}`}>{isPositive ? '▲' : '▼'} {growth}</span>}
+          </div>
+          <div className="metric-main">{s.mrr || '$0'}</div>
+          <div className="metric-sparkline">
+            {rh.length > 0 && <MiniChart data={rh} color="#10b981" sparkline={true} />}
+          </div>
         </div>
-        <div className="metric-box">
-          <label>SUBSCRIPTIONS</label>
-          <span className="metric-main">{s.subscriptions || '—'}</span>
+        <div className="metric-col with-separator">
+          <div className="metric-label">TOTAL</div>
+          <div className="metric-main">${s.all_time_revenue_usd?.toLocaleString() || s.all_time_revenue || '—'}</div>
+          <div className="metric-sparkline">
+            {rh.length > 0 && <MiniChart data={rh} color="#a855f7" sparkline={true} />}
+          </div>
         </div>
       </div>
-
-      {rh.length > 0 && (
-        <div className="chart-preview">
-          <MiniChart data={rh} />
-        </div>
-      )}
     </div>
   );
 }
 
-function DetailPanel({ s, onClose }) {
+function DetailPanel({ s, onClose, onUpdate }) {
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (s.for_sale == null && !loading) {
+      setLoading(true);
+      fetch(`${API}/api/startups/deep-search?url=${encodeURIComponent(s.url)}`, { method: 'POST' })
+        .then(res => res.json())
+        .then(resp => {
+           if (resp.status === 'ok' && onUpdate) {
+               onUpdate(resp.data);
+           }
+           setLoading(false);
+        })
+        .catch(() => setLoading(false));
+    }
+  }, [s.url, s.for_sale]);
+
   const plans = s.pricing || [];
   const insights = s.value_proposition || s.problem_solved || s.target_audience;
   
@@ -132,6 +148,7 @@ function DetailPanel({ s, onClose }) {
                 <h1 className="hero-title">{s.name}</h1>
                 <div className="hero-meta">{s.category} • {s.location || 'Global'}</div>
               </div>
+              {loading && <div className="sale-badge-large" style={{background: '#f59e0b', color: '#fff'}}>🔍 DEEP SEARCHING...</div>}
               {s.for_sale && <div className="sale-badge-large">FOR SALE</div>}
            </div>
            <p className="hero-desc">{s.description}</p>
@@ -310,6 +327,11 @@ export default function App() {
   const [resultCount, setResultCount] = useState(null);
   const [selectedStartup, setSelectedStartup] = useState(null);
 
+  const updateStartup = (updatedS) => {
+    setStartups(prev => prev.map(item => item.id === updatedS.id ? updatedS : item));
+    setSelectedStartup(updatedS);
+  };
+
   const pollRef = useRef(null);
 
   const fetchHistory = useCallback(async () => {
@@ -435,7 +457,7 @@ export default function App() {
         </div>
       </main>
 
-      {selectedStartup && <DetailPanel s={selectedStartup} onClose={() => setSelectedStartup(null)} />}
+      {selectedStartup && <DetailPanel s={selectedStartup} onClose={() => setSelectedStartup(null)} onUpdate={updateStartup} />}
     </div>
   );
 }
